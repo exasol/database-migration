@@ -31,6 +31,7 @@
     
 3. [Post-load optimization](#post-load-optimization)
 4. [Delta import](#delta-import)
+5. [Long statements in SQL clients](#long-statements-in-sql-clients)
 
 
 ## Overview
@@ -1063,135 +1064,164 @@ See the header of [saphana_to_exasol.sql](saphana_to_exasol.sql) for more inform
 
 ### Snowflake
 
-The [snowflake_to_exasol.sql](snowflake_to_exasol.sql) script generates the statements to migrate a **Snowflake**
-database (verified on Snowflake 10.24, JDBC driver 4.3.2) to Exasol v8. It runs on the **target** Exasol database,
-reads the **source** metadata through a Snowflake **JDBC** connection, and **returns** the statements to recreate and
-load the source. It changes nothing itself — you review the output and run it, in the order returned.
-
-Snowflake is three-level (`database.schema.table`); Exasol is two-level (`schema.table`). `FLATTEN_DB_TO_SCHEMA=false`
-maps a Snowflake schema to an Exasol schema of the same name; `=true` maps it to `"<database>_<schema>"`
-(collision-safe when migrating several databases whose schema names overlap). `DB_FILTER` selects databases by
-name/pattern against every database the connection's role can see — including shares / imported / personal databases
-(e.g. `SNOWFLAKE_SAMPLE_DATA`). Snowflake's internal `SNOWFLAKE` application DB is skipped automatically (it is not
-listed in `INFORMATION_SCHEMA.DATABASES`), and every `INFORMATION_SCHEMA` schema is always excluded.
+The [snowflake_to_exasol.sql](snowflake_to_exasol.sql) script generates the statements to migrate **Snowflake**
+databases to Exasol v8 (verified on Snowflake 10.42.104, Snowflake JDBC driver 4.4.1). It runs on the **target** Exasol
+database, reads the **source** metadata through a JDBC connection and **returns** the statements to recreate and load the
+source. It changes nothing itself — you review the output and run it, in the order returned.
 
 **Step by step**
 * **Install** the script on the **target** database (run [snowflake_to_exasol.sql](snowflake_to_exasol.sql) once; it
   creates `DATABASE_MIGRATION.SNOWFLAKE_TO_EXASOL`).
-* **Install the Snowflake JDBC driver in BucketFS** — `snowflake-jdbc` **4.3.1 or higher** from Maven
-  ([net.snowflake:snowflake-jdbc](https://mvnrepository.com/artifact/net.snowflake/snowflake-jdbc)); create a
-  `settings.cfg` and upload both to BucketFS per the
-  [Exasol driver setup guide](https://docs.exasol.com/db/latest/loading_data/connect_sources/snowflake.htm) (for the
-  connection-string options see [Snowflake's JDBC configuration docs](https://docs.snowflake.com/en/developer-guide/jdbc/jdbc-configure)).
-* **Create a connection** on the target pointing at the Snowflake source. A ready-to-edit `CREATE CONNECTION` example
-  and a test are at the bottom of the script. **The connection string must contain `JDBC_QUERY_RESULT_FORMAT=JSON`**
-  — the JSON result format is required (the `ARROW` default is not usable with this Exasol / Snowflake-JDBC combination,
-  and the script's type and numeric handling assume JSON). Keep this option in the URL.
-* **Adapt the `EXECUTE SCRIPT` parameters** to your scenario and run it.
-* **Copy the result set** into another session and execute the statements **in the output order** (the CONSTRAINT
-  STATE section, and — if enabled — the DATA VALIDATION section, run after the IMPORTs).
+* **Install the JDBC driver** in BucketFS: `snowflake-jdbc` 4.x (verified with 4.4.1) from
+  [Maven](https://mvnrepository.com/artifact/net.snowflake/snowflake-jdbc) (`settings.cfg`:
+  `DRIVERMAIN=net.snowflake.client.api.driver.SnowflakeDriver`), see
+  [Load data from Snowflake](https://docs.exasol.com/db/latest/loading_data/connect_sources/snowflake.htm).
+* **Create a connection** on the target. The URL needs `QUOTED_IDENTIFIERS_IGNORE_CASE=false` (the script stops when the
+  session has it set to TRUE), `warehouse=`, `db=` and the result format:
+  * `JDBC_QUERY_RESULT_FORMAT=ARROW` (recommended, faster - the loads took 22-30 % less time in the tests): needs the
+    Exasol database parameter `-etlJdbcJavaEnv=--add-opens=java.base/java.nio=ALL-UNNAMED` once (see below); without
+    it ARROW fails in the Exasol JVM.
+  * `JDBC_QUERY_RESULT_FORMAT=JSON`: works without any database change.
+
+  Both formats deliver the same values. Examples (programmatic access token, key pair) and a connection test are at the
+  bottom of the script.
+* **Adapt the `EXECUTE SCRIPT` parameters** and run it (18-40 s for one database: it reads the metadata with a
+  few JDBC queries). Invalid parameter values stop the script with a clear error.
+* **Run the result set in ONE session, in the output order** — ideally with stop-on-error (EXAplus `-x`). In EXAplus run
+  `SET DEFINE OFF;` first when the output contains `&` (a note says so). The output sets `TIME_ZONE = 'UTC'` and
+  `NLS_TIMESTAMP_FORMAT` before the IMPORTs and restores both at the end. Re-running the output replaces the target tables.
+
+**Database parameter for ARROW** (once, on a cluster node as `root` or a member of `exadbadm`, e.g. after
+`c4 connect -i <play_id> -s cos`; the database is down between stop and start). Example with two existing parameters:
+
+```bash
+confd_client db_info db_name: <db>     # line "params": the current parameters, e.g. -etlCheckCertsDefault=0 -etlJdbcJavaEnv=-Xmx2048M
+confd_client db_stop db_name: <db>
+confd_client db_configure db_name: <db> params: ['']
+confd_client db_configure db_name: <db> params_add: '[-etlCheckCertsDefault=0 -etlJdbcJavaEnv=-Xmx2048M:;--add-opens=java.base/java.nio=ALL-UNNAMED]'
+confd_client db_info db_name: <db>     # check "params"
+confd_client db_start db_name: <db>
+```
+
+* `params: ['']` empties the list, `params_add` sets it again - so it must contain **all** current parameters.
+* No space inside a value: the list is space-separated, the rest would become an unknown parameter and the database
+  would not start.
+* Only one `-etlJdbcJavaEnv` entry counts (the last one): combine Java options with `:;` as above. Without other Java
+  options: `-etlJdbcJavaEnv=--add-opens=java.base/java.nio=ALL-UNNAMED`. `--add-opens` has two hyphens.
+* To remove it again: the same steps, with the list without `:;--add-opens=java.base/java.nio=ALL-UNNAMED`.
 
 ```sql
 EXECUTE SCRIPT DATABASE_MIGRATION.SNOWFLAKE_TO_EXASOL(
-    'SNOWFLAKE_JDBC',       -- CONNECTION_NAME: Snowflake JDBC connection
-    true,                   -- IDENTIFIER_CASE_INSENSITIVE: true (recommended) => fold ALL identifiers to UPPER so Exasol queries never need quotes; false => keep verbatim/quoted
-    '%',                    -- DB_FILTER: Snowflake database(s): 'MYDB', 'DB%', 'D1, D2', '%' (every database the role can see, incl. shares; internal SNOWFLAKE app DB skipped)
-    '%',                    -- SCHEMA_FILTER: schema(s): 'MYSCHEMA', 'APP%', 'S1, S2', '%' (all; INFORMATION_SCHEMA excluded)
-    '%',                    -- TABLE_FILTER: table(s): 'MY_TABLE', 'MY%', 'T1, T2', '%' (all base tables)
-    '',                     -- TARGET_SCHEMA: Exasol target schema; '' (recommended) => derive from source (see FLATTEN_DB_TO_SCHEMA)
-    false,                  -- FLATTEN_DB_TO_SCHEMA: false (recommended) => Exasol schema = <schema>; true => <database>_<schema> (multi-DB collision-safe)
-    'AUTO',                 -- PARALLEL_STATEMENTS: 'AUTO' (Exasol VCPU/NODES/2, even, 4..64), a positive integer, or 1 (no split). Split per table via HASH(*) bucketing (exact 1:1). Best on multi-node Exasol + large tables.
-    100000,                 -- PARALLEL_MIN_ROWS: split only tables with >= this many source rows (default 100000); smaller tables import as a single statement even when PARALLEL_STATEMENTS>1. 0 => always split.
-    'FORCE_DISABLE',        -- CONSTRAINT_STATE: 'FORCE_DISABLE' (recommended; PK/FK metadata only), 'SET_AS_SOURCE' or 'FORCE_ENABLE' (Exasol validates the data)
-    true,                   -- GENERATE_COMMENTS: true (recommended) => migrate Snowflake comments as COMMENT ON; false => skip
-    true,                   -- GENERATE_VIEWS: true => emit source views as a commented manual-review section; false => skip
-    'CAP',                  -- DECIMAL_OVERFLOW: 'CAP' (recommended; NUMBER>36 -> DECIMAL(36,s)), 'DOUBLE' (~15 digits) or 'VARCHAR' (lossless text)
-    true,                   -- NUMBER_FAST_RAW: true (default, ~3-4x faster) => read NUMBER raw; a value with > ~18 significant digits fails loudly (ETL-5402, never corrupts). false => safe (raw for precision<=18, TO_VARCHAR for 19..36)
-    'HEX',                  -- BINARY_HANDLING: 'HEX' (recommended; BINARY as hex text) or 'SKIP' (load NULL)
-    false,                  -- TRUNCATE_LONG_STRINGS: false (recommended) => import fails on a value > 2,000,000 chars; true => cut such values to 2,000,000 chars and import
-    false                   -- CHECK_MIGRATION: false (recommended default) => skip; true => also build "<table>_MIG_CHK" metric tables + a "<schema>_MIG_CHK" summary (source vs target) for post-load validation
+    'SNOWFLAKE_JDBC',   -- CONNECTION_NAME
+    true,               -- IDENTIFIER_CASE_INSENSITIVE: true (recommended) => fold all identifiers to UPPER case
+    'MY_DATABASE',      -- DB_FILTER: database name(s) or LIKE pattern(s), comma separated; '%' = every database the role sees, incl. shares such as SNOWFLAKE_SAMPLE_DATA
+    '%',                -- SCHEMA_FILTER: schema name(s) or LIKE pattern(s) ('%' = all; case-sensitive, unquoted names are upper case)
+    '%',                -- TABLE_FILTER: table name(s) or LIKE pattern(s)
+    '',                 -- TARGET_SCHEMA: '' (recommended) => the source schema name; '"MySchema"' => this exact name
+    false,              -- FLATTEN_DB_TO_SCHEMA: false => "schema"."table"; true => "database_schema"."table" (several databases)
+    'AUTO',             -- PARALLEL_STATEMENTS: 'AUTO' (recommended; per table ceil(sqrt(rows / 25000)), 2..VCPU/2 (4..64), at most 8 per Exasol node and at most max(8, ceil(rows / 15000000)), a HASH split at most 8, then, from the node count on, the nearest multiple of the Exasol nodes within these limits), a number >= 1 (no per-table sizing), or 1 = one STATEMENT per table. Do not write to the source during the load
+    250000,             -- PARALLEL_MIN_ROWS: tables with fewer rows are read with one STATEMENT
+    'FORCE_DISABLE',    -- CONSTRAINT_STATE: 'FORCE_DISABLE' (recommended), 'SET_AS_SOURCE' (enforced keys of hybrid tables) or 'FORCE_ENABLE'
+    true,               -- GENERATE_COMMENTS: schema, table and column comments
+    true,               -- GENERATE_VIEWS: views, materialized views and dynamic tables as a commented review section
+    false,              -- MIGRATE_MATERIALIZED_VIEWS: true => copy their rows as tables (snapshot)
+    'CAP',              -- DECIMAL_OVERFLOW: 'CAP' (recommended), 'DOUBLE' or 'VARCHAR' for NUMBER(p > 36)
+    true,               -- NUMBER_FAST_RAW: true (recommended) => NUMBER read raw; a scale-0 value outside the 64-bit integer range fails loudly
+    'HEX',              -- BINARY_HANDLING: 'HEX' (hex text) or 'SKIP'
+    false,              -- TRUNCATE_LONG_STRINGS: false (recommended) => a value > 2,000,000 characters fails the IMPORT
+    'FAIL',             -- TEMPORAL_OUT_OF_RANGE: 'FAIL' (recommended), 'NULL' or 'CLAMP' for years outside the Exasol range
+    false               -- CHECK_MIGRATION: true => data validation into DATABASE_MIGRATION."<schema>_MIG_CHK"
 );
 ```
 
-This script generates, in this order: an informational header; `CREATE SCHEMA` / `CREATE TABLE` (every type mapped,
-plus `NOT NULL`); `PRIMARY KEY`s and `FOREIGN KEY`s (created disabled, composite supported); table & column
-`COMMENT`s; the `IMPORT`s; a **CONSTRAINT STATE** section to run after the load; the source views as a **commented**
-review section; and (with `CHECK_MIGRATION`) a **DATA VALIDATION** section.
+This script generates, in this order:
+* a header and **notes** (`-- !!! …` = attention, `-- NOTE …` = information)
+* `CREATE SCHEMA`, and per table `DROP TABLE IF EXISTS … CASCADE CONSTRAINTS` + `CREATE TABLE`
+* `PRIMARY KEY`s and `FOREIGN KEY`s (created disabled), schema, table and column `COMMENT`s
+* the TIME ZONE block and the `IMPORT`s, a **CONSTRAINT STATE** section for `SET_AS_SOURCE` / `FORCE_ENABLE`
+* with `CHECK_MIGRATION`: a **DATA VALIDATION** section; then the restore of the session settings
+* with `GENERATE_VIEWS`: views, materialized views and dynamic tables as a **commented** review section (the
+  definitions of migrated dynamic tables and materialized views are always listed)
 
-**Data types & limitations.** *Every* Snowflake 10.24 type was CREATE-probed live and its transfer verified through
-`IMPORT FROM JDBC`. `NUMBER(p,s)` → `DECIMAL(p,s)` (`p>36` → `DECIMAL_OVERFLOW`; Snowflake's default for
-`INT`/`BIGINT`/… is `NUMBER(38,0)`, which therefore goes through `DECIMAL_OVERFLOW`); `FLOAT` → `DOUBLE`
-(**`inf`/`-inf`/`NaN` → `NULL`**, Exasol has none); `TEXT` → `VARCHAR(min(len,2000000)) UTF8`; `BINARY` → `VARCHAR`
-**hex** (`BINARY_HANDLING`); `BOOLEAN` → `BOOLEAN`; `DATE` → `DATE`; **`TIME(p)` → `VARCHAR`** (Exasol has no TIME
-type); `TIMESTAMP_NTZ`/`DATETIME(p)` → `TIMESTAMP(min(p,9))`; **`TIMESTAMP_LTZ`/`TIMESTAMP_TZ(p)` → `TIMESTAMP`
-normalized to UTC**; `VARIANT`/`OBJECT`/`ARRAY`/`MAP` → `VARCHAR` **JSON** text (compact, via `TO_JSON`);
-`GEOGRAPHY`/`GEOMETRY` → `VARCHAR` (**WKT**, via `ST_ASTEXT`); `VECTOR` → `VARCHAR` (JSON array). Anything else (e.g.
-the preview `FILE` type) → `VARCHAR(2000000)` catch-all (never silently dropped). The IMPORT **fails loudly rather than
-corrupting data** when a `NUMBER` needs more than 36 digits under `DECIMAL_OVERFLOW='CAP'`, or a text/JSON/hex value
-exceeds 2,000,000 chars (unless `TRUNCATE_LONG_STRINGS=true`). Sub-second timestamps preserve **full nanosecond**
-precision (Exasol `TIMESTAMP(9)`).
+**Time zones.** `TIMESTAMP_LTZ` / `TIMESTAMP_TZ` become `TIMESTAMP(n) WITH LOCAL TIME ZONE` (the instant is kept, the
+offset of a TZ value is not). Run the `ALTER SESSION SET TIME_ZONE = 'UTC'` and the IMPORTs in the same session.
 
-**Why some columns are read with a function on the source.** Verified live: several Snowflake types do not transfer
-raw over JDBC, so the generated IMPORT converts them on the Snowflake side — `BINARY` via `HEX_ENCODE`;
-`TIMESTAMP_LTZ`/`TIMESTAMP_TZ` via `CONVERT_TIMEZONE('UTC', …)`; `TIME` via `TO_CHAR(…, 'HH24:MI:SS.FF9')`;
-`VARIANT`/`OBJECT`/`ARRAY`/`MAP` via `TO_JSON(CAST(… AS VARIANT))`; `GEOGRAPHY`/`GEOMETRY` via `ST_ASTEXT`; `VECTOR`
-via `TO_JSON(…::ARRAY)`; `FLOAT` via a finite guard (`inf`/`NaN` → `NULL`). Everything else — `NUMBER` (see below),
-`TEXT`, `BOOLEAN`, `DATE`, `TIMESTAMP_NTZ` — transfers directly. The `FLOAT` finite guard is **always on**: it was
-benchmarked at ~0 % overhead (1M rows × 8 `FLOAT`: 6.9 s raw vs 5.9 s guarded, within noise), so there is no reason to
-make it optional.
+**Exact data.** `FLOAT` values arrive bit-exactly with both result formats (JSON alone would keep only about 10 digits; inf / NaN
+become NULL, Exasol accepts at most ±1.7976e308). Timestamps are transferred as text and keep their exact value for
+every year. `NUMBER(p > 36)` keeps its scale under `CAP` (a scale above 35 is rounded, a note names such columns).
+Years outside the Exasol range fail loudly by default (Snowflake accepts year 0). `VARIANT` / `OBJECT` / `ARRAY` /
+`GEOGRAPHY` / `VECTOR` become JSON / WKT text, `TIME` text, `DECFLOAT` exact text, `BINARY` hex text, `FILE` the JSON of
+its file reference. Empty strings arrive as NULL (Exasol), so `NOT NULL` is kept only on DECIMAL, BOOLEAN, DATE and
+TIMESTAMP targets (not on FLOAT / DOUBLE, TIME or text columns, and not on DATE / TIMESTAMP columns under
+`TEMPORAL_OUT_OF_RANGE = 'NULL'`).
 
-**Numeric read performance (`NUMBER_FAST_RAW`, default `true`).** Exasol reads the Snowflake JDBC result in JSON
-format, which transfers integers as int64 — a value with more than ~18 significant digits then fails to transfer raw
-(`ETL-5402`). Snowflake's default for `INT`/`BIGINT`/… is `NUMBER(38,0)`, so a *conservative* reader would wrap every
-`NUMBER` in `TO_VARCHAR` and let the Exasol `DECIMAL` re-parse it — but on numeric-heavy tables that coercion measured
-**~3–4× slower** (1M rows × 8 `NUMBER`: 6.8 s raw vs 24.4 s coerced). In practice almost all real data (keys, amounts,
-counts) stays well under 18 significant digits, so the default `NUMBER_FAST_RAW=true` reads every `NUMBER` **raw** for
-maximum speed and **fails loudly** (`ETL-5402`, never corrupts) on the rare value that exceeds the int64 range. Set
-`NUMBER_FAST_RAW=false` for the safe path: values with `precision ≤ 18` are still read raw, `19 ≤ precision ≤ 36` are
-read via `TO_VARCHAR`. Columns with `precision > 36` always follow `DECIMAL_OVERFLOW` (independent of this switch); for
-genuinely huge values use `NUMBER_FAST_RAW=false` and/or `DECIMAL_OVERFLOW='VARCHAR'`. All four combinations were
-verified live (raw exact on normal data; fail-loud on 30- and 38-digit values; safe path lossless for 30-digit values;
-`DECIMAL_OVERFLOW='VARCHAR'` lossless for 38-digit values in both modes).
+**Parallel import.** Leave `PARALLEL_STATEMENTS = 'AUTO'` - it is the recommended setting and needs no tuning: for
+every table the script picks the number of parallel `STATEMENT` clauses from the size of the table and the size of the
+Exasol cluster - more STATEMENTs pay off only for large tables (tables below `PARALLEL_MIN_ROWS`, default 250,000 rows,
+are read with one STATEMENT; the exact rule is in the script header). Each STATEMENT reads a range of the clustering
+key or of a single-column primary key (exact 1:1). A table without such a column, or with too few or too unevenly
+spread values in it, is read in `HASH` buckets, at most 8 with `AUTO`, because every such STATEMENT reads the whole
+table. A `PARALLEL` note names the method and the number per table. Very large tables use up to 8 STATEMENTs per
+Exasol node; each STATEMENT runs its own JDBC driver process (about 1.5-2 CPU cores and the Java memory set by
+`etlJdbcJavaEnv`) - on nodes with little free memory set `PARALLEL_STATEMENTS` lower. Every STATEMENT is a separate
+Snowflake query: **do not write to the source tables during the load**.
+Two measured hints: for a table of 250 million rows without a suitable column (`HASH`), a fixed
+`PARALLEL_STATEMENTS = 16` was about 10 % faster than AUTO's 8 on a Medium warehouse, but slower on X-Small (larger
+warehouses were not measured at this size). A very wide table with few rows (below `PARALLEL_MIN_ROWS`, but gigabytes
+of data) is read with one STATEMENT - generate it in a separate call (`TABLE_FILTER`) with `PARALLEL_MIN_ROWS = 0` and
+e.g. `PARALLEL_STATEMENTS = 8` (measured: 120,000 rows of 40 KB, 81 s -> 30 s).
 
-**Constraints.** Snowflake `PRIMARY KEY` / `FOREIGN KEY` are **informational** (not enforced) and their columns are not
-exposed in `INFORMATION_SCHEMA`; the script reads them via `SHOW PRIMARY KEYS` / `SHOW IMPORTED KEYS`, migrates them
-(composite supported), creates them **disabled**, and a final CONSTRAINT STATE section sets them per `CONSTRAINT_STATE`.
-Identity/autoincrement columns are migrated as plain columns.
+**Benchmark.** Exasol with 4 nodes (4 x AWS r8a.4xlarge, 64 vCPUs), Snowflake Enterprise in AWS eu-central-1 with a
+Medium warehouse (Gen2), one table with 10 columns and a primary key:
 
-**Multiple databases.** With `DB_FILTER` matching several databases, use `FLATTEN_DB_TO_SCHEMA=true` if the same schema
-name occurs in more than one database (otherwise both would map to the same Exasol schema and collide).
+| Table | `AUTO` | 1 STATEMENT | faster |
+|---|---|---|---|
+| 720 million rows (14.1 GB in Snowflake) | **3 min 55 s** (32 STATEMENTs) | about 29 min (extrapolated) | 7.4x |
+| 72 million rows (1.4 GB) | **40.4 s** (8) | 2 min 54 s | 4.3x |
+| 7.2 million rows | **13.3 s** (8) | 21.7 s | 1.6x |
+| 720,000 rows | **8.3 s** (8) | 8.4 s | 1.0x |
+| 250,000 rows | **4.2 s** (4) | 5.7 s | 1.3x |
 
-**Parallel import (`PARALLEL_STATEMENTS`).** Each table's `IMPORT` is split into N parallel `STATEMENT` clauses, each
-reading a disjoint `HASH(*)` bucket of the source (`mod(mod(hash(*),N)+N,N)=k`). The split is **exhaustive and
-disjoint**, so the migration is **exactly 1:1** (no row lost or duplicated — verified live, and additionally validated
-by `CHECK_MIGRATION`'s row-count comparison). `'AUTO'` sizes N from the Exasol cluster (`VCPU/NODES/2`, rounded to an
-even number, clamped to 4..64); you can also pass a fixed integer, or `1` to disable splitting. Because Snowflake has
-no `ROWID`/user partitions, each of the N statements re-scans the whole table, so parallelism **pays off on multi-node
-Exasol clusters and large tables**; on a single node or for small tables it can be slower than `1` — benchmark for your
-setup. The generated output states the resolved N in a header comment. (Size the Snowflake warehouse to match N.)
+Times are the load alone; the generator call takes another 20-40 s. A Small or Medium warehouse gives the best value
+(720 million rows with 32 STATEMENTs: 5 min 46 s / 3 min 55 s for about USD 1.0 / 1.4), Large when time matters;
+X-Large was hardly faster, because the Exasol cluster was the limit. These loads used `JDBC_QUERY_RESULT_FORMAT=JSON`;
+with `ARROW` the same loads took 22-30 % less time (side by side, 720 million rows: Medium 3 min 5 s instead of
+3 min 58 s, X-Small 6 min 41 s instead of 9 min 31 s). Verified on Snowflake 10.42.104 with the Snowflake JDBC driver
+4.4.1 and Exasol 2025.1.17.
 
-Because that per-statement re-scan is wasteful on small tables, **`PARALLEL_MIN_ROWS` (default `100000`)** gates the
-split by source size: a table is only split when its `INFORMATION_SCHEMA.TABLES.ROW_COUNT` is **≥ the threshold**
-(or unknown/`NULL`, which is treated as large); smaller tables are imported as a single, unbucketed statement even when
-`PARALLEL_STATEMENTS>1`. Set it to `0` to always split, or raise it if you only want your biggest tables parallelized.
-The decision is per table, so one `EXECUTE` over a mixed schema splits the big tables and single-streams the small ones.
+**Use a dedicated migration role.** It must read every object to migrate (USAGE on the warehouse, the databases and
+the schemas, SELECT on the tables / views / materialized views, and the privileges to read the policy references -
+otherwise a `POLICIES NOT CHECKED` warning) and it must be **exempted by every row access and masking policy**. In
+Snowflake even `ACCOUNTADMIN` is subject to these policies unless the policy body exempts the role (verified: it saw 2
+of 4 rows and masked values), so an admin user alone is not enough - the policy owner must exempt the migration role
+(or detach the policies for the duration of the migration). The output names every affected table and column
+(`ROW ACCESS POLICY` / `MASKING POLICY` warnings), and `CHECK_MIGRATION` shows filtered rows as a `ROW_CNT_CATALOG`
+deviation.
 
-**Not migrated (out of scope):** indexes, `UNIQUE`/`CHECK` constraints, sequences, column defaults, stages, streams,
-tasks, procedures/functions. **Always excluded:** Snowflake's internal `SNOWFLAKE` application DB (not listed in
-`INFORMATION_SCHEMA.DATABASES`) and every `INFORMATION_SCHEMA` schema. Shares / imported / personal databases are
-migrated when they match `DB_FILTER`.
+**Table kinds.** Dynamic tables are copied as tables (their definition is listed for review), materialized views only
+with `MIGRATE_MATERIALIZED_VIEWS`; external and event tables are not migrated; views are listed for manual review.
 
-**Migration check (`CHECK_MIGRATION=true`).** For every migrated table the script builds a `"<table>_MIG_CHK"` table of
-standardized, cross-database-comparable metrics (row count, per-column NULL counts, exact `NUMBER(≤36)` MIN/MAX/SUM,
-`DATE` MIN/MAX (to the day) and `TIMESTAMP_NTZ` MIN/MAX (to the **nanosecond**), DISTINCT counts) computed on **both**
-Snowflake and Exasol, plus a
-`DATABASE_MIGRATION."<schema>_MIG_CHK"` summary flagging each metric **`OK` / `DEVIATION`**. Review with
-`SELECT * FROM DATABASE_MIGRATION."<schema>_MIG_CHK" WHERE "STATUS" = 'DEVIATION';`.
+**Migration check (`CHECK_MIGRATION=true`).** Row counts (incl. the catalog row count, which reveals row access
+policies), NULL / distinct counts, numeric MIN / MAX / SUM, date/time MIN / MAX (UTC for LTZ/TZ), FLOAT MIN / MAX
+bit-exactly and text lengths are compared on both sides; review with
+`SELECT * FROM DATABASE_MIGRATION."<schema>_MIG_CHK" WHERE "STATUS" IN ('INCOMPLETE', 'DEVIATION');`. The check reads
+every source table again (warehouse time).
 
-**Privileges/visibility:** the source metadata is read **through the connection's user/role**, so the script sees only
-the objects that user may access. **To migrate everything, use a role with sufficient privileges on the source.**
+**Not migrated (out of scope):** views (only listed), external and event tables, sequences, stages, streams, tasks,
+pipes, functions / procedures, tags, policies, users, roles and grants; `UNIQUE` constraints.
 
-See the header of [snowflake_to_exasol.sql](snowflake_to_exasol.sql) for more information!
+**Known limits.** The 10 days 1582-10-05 … 1582-10-14 do not exist in Exasol (DATE values there arrive 10 days later,
+timestamps as 1582-10-15); `CHECK_MIGRATION` compares only MIN / MAX of date/time columns. A STATEMENT of 131,072 bytes
+or more is rejected by Exasol (a `SIZE LIMIT` note names such tables; with the exact FLOAT path about 440 FLOAT columns
+with 30-character names fit). A primary key with an empty string value cannot be enabled (`''` is `NULL`). Comments and
+`DEFAULT` texts are copied as they are: with `?` or a colon / backslash before a quote, DbVisualizer may ask for
+parameter values - disable its parameter substitution for that run.
+
+**Privileges (Exasol side):** the user needs the system privilege `IMPORT`, the connection granted with
+`GRANT CONNECTION` (`ACCESS ON CONNECTION` is not enough), `CREATE SCHEMA` / `CREATE TABLE` for the target, and for
+`CHECK_MIGRATION` the right to create tables in the script schema.
+
+See the header of [snowflake_to_exasol.sql](snowflake_to_exasol.sql) for the complete type mapping and limits.
 
 
 ### SQL Server
@@ -1494,3 +1524,27 @@ What they do:
 This folder contains a script that can be used if you want to import data on a regular basis.
 What it does:
 - Import only data that hasn't been imported yet by performing a delta import based on a given column (further explaination [inside the folder](delta_import))
+
+## Long statements in SQL clients
+
+All migration scripts return the generated statements as a result set, one statement per row. Some rows are long: the
+`CREATE TABLE` of a wide table, or an `IMPORT` with many columns and several parallel `STATEMENT` clauses, can have tens
+of thousands of characters. SQL clients may show, copy or export only the beginning of such a value (DbVisualizer, for
+example, cuts text values after 1,000 characters by default - *Max Chars* under *Tools -> Tool Properties -> General /
+Data Formats*). A cut statement fails when it is run.
+
+So write the result to a file and run the file (in one session, in the order of the file):
+* **DbVisualizer Pro** - run the `EXECUTE SCRIPT` inside an `@export` block. `Format="CSV"` is required: with a `.sql`
+  file name alone, DbVisualizer writes `INSERT` statements. `@set maxrows -1` exports all rows.
+  ```sql
+  @set maxrows -1;
+  @export on;
+  @export set Filename="/path/to/migration.sql" Format="CSV" CsvIncludeColumnHeader="false" QuoteTextData="None" QuoteDuplicateEmbedded="false" ShowNullAs="" Encoding="UTF-8";
+  EXECUTE SCRIPT DATABASE_MIGRATION.<script>(...);
+  @export off;
+  ```
+* **Other clients** (DbVisualizer Free, DBeaver, DataGrip, ...) - raise the client's limit for long text values above
+  the longest statement, then export the result to a text or CSV file without column header and without quotes. A
+  single long statement can also be copied from the client's value viewer (DbVisualizer: double-click the cell).
+
+Before running the file, check that nothing is cut - for example, that the longest `IMPORT` ends with `;`.
